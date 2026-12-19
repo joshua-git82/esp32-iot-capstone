@@ -1,4 +1,4 @@
-# Level 3 – Resilient MQTT sensor node (ESP32)
+# Level 4 – Resilient MQTT sensor node (ESP32)
 
 Reads a sensor every 5 s and publishes JSON to an MQTT broker. If WiFi/MQTT drops, readings
 are buffered and sent once the connection is back.
