@@ -1,0 +1,113 @@
+// Level 4 capstone: ESP32 sensor node.
+// Wake -> read -> buffer -> connect -> publish (incl. buffered) -> deep sleep.
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <time.h>
+#include "secrets.h"                       // WIFI_SSID, WIFI_PASS, MQTT_USER, MQTT_PASS (NOT in git)
+
+#define SLEEP_SECONDS   30                 // demo value; use minutes for a real battery node
+#define WIFI_TIMEOUT_MS 10000
+#define MQTT_TIMEOUT_MS 8000
+#define HARD_LIMIT_MS   25000              // never stay awake longer than this
+#define DEMO_OUTAGE     1                  // 1 = wakes 4-6 skip the network, to prove buffering
+
+const char* MQTT_HOST   = "broker.hivemq.com";
+const int   MQTT_PORT   = 1883;
+const char* TOPIC_BASE  = "melfi-l4/node1";   // make unique; same value in dashboard/index.html
+const int   SENSOR_PIN  = 34;
+
+struct Reading { uint32_t seq; int64_t ts; int32_t value; };
+const int BUF_SIZE = 50;
+
+// RTC memory survives deep sleep, so the buffer survives every sleep cycle.
+RTC_DATA_ATTR uint32_t bootCount = 0;
+RTC_DATA_ATTR uint32_t seqNo = 0;
+RTC_DATA_ATTR int head = 0, count = 0;
+RTC_DATA_ATTR Reading buf[BUF_SIZE];
+
+WiFiClient net;
+PubSubClient mqtt(net);
+char topicReadings[64], topicStatus[64];
+
+void bufPush(const Reading& r) {
+  int idx = (head + count) % BUF_SIZE;
+  buf[idx] = r;
+  if (count < BUF_SIZE) count++; else head = (head + 1) % BUF_SIZE;   // drop oldest
+}
+
+void goToSleep() {
+  Serial.printf("Sleeping %d s (%d buffered)\n", SLEEP_SECONDS, count);
+  Serial.flush();
+  WiFi.disconnect(true);
+  esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_SECONDS * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+bool connectWifi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TIMEOUT_MS) delay(200);
+  return WiFi.status() == WL_CONNECTED;
+}
+
+bool connectMqtt() {
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  String id = "esp32-l4-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  unsigned long t0 = millis();
+  while (!mqtt.connected() && millis() - t0 < MQTT_TIMEOUT_MS) {
+    bool ok = MQTT_USER[0]
+      ? mqtt.connect(id.c_str(), MQTT_USER, MQTT_PASS, topicStatus, 0, true, "offline")
+      : mqtt.connect(id.c_str(), nullptr, nullptr, topicStatus, 0, true, "offline");  // last will
+    if (!ok) delay(500);
+  }
+  return mqtt.connected();
+}
+
+bool publishReading(const Reading& r, bool buffered) {
+  char msg[128];
+  snprintf(msg, sizeof(msg), "{\"seq\":%lu,\"ts\":%lld,\"value\":%ld,\"buffered\":%s}",
+           (unsigned long)r.seq, (long long)r.ts, (long)r.value, buffered ? "true" : "false");
+  return mqtt.publish(topicReadings, msg);
+}
+
+void setup() {
+  Serial.begin(115200);
+  bootCount++;
+  snprintf(topicReadings, sizeof(topicReadings), "%s/readings", TOPIC_BASE);
+  snprintf(topicStatus,   sizeof(topicStatus),   "%s/status",   TOPIC_BASE);
+
+  // 1. Sample and buffer first, so the reading is safe before any network step.
+  time_t now = time(nullptr);
+  if (now < 100000) now = 0;                         // clock not synced yet
+  Reading cur = { seqNo++, (int64_t)now, analogRead(SENSOR_PIN) };
+  bufPush(cur);
+  Serial.printf("Wake #%lu: read seq=%lu value=%ld\n",
+                (unsigned long)bootCount, (unsigned long)cur.seq, (long)cur.value);
+
+  bool skipNet = DEMO_OUTAGE && bootCount >= 4 && bootCount <= 6;
+  if (skipNet) { Serial.println("DEMO outage: network skipped"); goToSleep(); }
+
+  // 2. Connect with timeouts; on failure just sleep, the buffer is kept.
+  if (!connectWifi()) { Serial.println("WiFi failed"); goToSleep(); }
+  configTime(0, 0, "pool.ntp.org");
+  for (int i = 0; i < 15 && time(nullptr) < 100000; i++) delay(200);
+  if (!connectMqtt()) { Serial.println("MQTT failed"); goToSleep(); }
+
+  // 3. Publish status and flush everything buffered, oldest first.
+  mqtt.publish(topicStatus, "online", true);
+  int sent = 0;
+  while (count > 0 && millis() < HARD_LIMIT_MS) {
+    Reading& r = buf[head];
+    if (!publishReading(r, r.seq != cur.seq)) break;
+    head = (head + 1) % BUF_SIZE; count--; sent++;
+    mqtt.loop();
+  }
+  Serial.printf("Published %d readings, %d left\n", sent, count);
+  mqtt.publish(topicStatus, "asleep", true);         // clean exit; the last will covers crashes
+  mqtt.loop();
+  mqtt.disconnect();
+  goToSleep();
+}
+
+void loop() { /* never reached: every path ends in deep sleep */ }
